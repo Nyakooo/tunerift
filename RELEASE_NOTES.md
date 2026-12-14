@@ -1,6 +1,9 @@
-## Tunerift v0.1.8
+## Tunerift v0.1.9
 
 ### 更新 / Changes
+
+- Windows 上同时保存配置时，先关闭临时文件，再对短暂的访问冲突进行有限重试。
+  On Windows, concurrent saves now close the temporary file before replacement and retry brief access conflicts.
 
 - 修复恢复会话后换线无效的问题。设置中按 `r` 可开启断流自动重连，默认关闭。每次播放最多重试三次，按空格可取消。
   Switching routes now works after restoring a session. Press `r` in Settings to enable automatic reconnection (off by default). Tunerift retries up to three times per session. Press Space to cancel.

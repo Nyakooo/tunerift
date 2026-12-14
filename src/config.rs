@@ -300,8 +300,22 @@ impl Config {
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path).context("保存配置失败")?;
-        Ok(())
+        let mut pending = tmp.into_temp_path();
+        let mut delays = [5, 10, 20, 40].into_iter();
+        loop {
+            let Err(e) = pending.persist(path) else {
+                return Ok(());
+            };
+            if cfg!(windows)
+                && matches!(e.error.raw_os_error(), Some(5 | 32))
+                && let Some(ms) = delays.next()
+            {
+                pending = e.path;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            } else {
+                return Err(e.error).context("保存配置失败");
+            }
+        }
     }
 }
 pub fn config_path(portable: bool, explicit: Option<PathBuf>) -> Result<PathBuf> {
@@ -408,6 +422,28 @@ mod tests {
         fs::write(&other, "other writer").unwrap();
         Config::default().save(&path).unwrap();
         assert_eq!(fs::read_to_string(other).unwrap(), "other writer");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn locked_destination_preserves_previous_config_and_allows_later_save() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = Config::default();
+        config.save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        config.volume = 17;
+        assert!(config.save(&path).is_err());
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        config.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap().volume, 17);
     }
     #[test]
     fn concurrent_saves_leave_one_complete_config() {
