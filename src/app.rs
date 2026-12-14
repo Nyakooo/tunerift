@@ -1,3 +1,5 @@
+mod loader;
+mod playback;
 use crate::{
     audio::{AudioEvent, Player},
     cache::{self, DirectoryCache},
@@ -122,13 +124,14 @@ pub struct App {
     directory_tx: mpsc::Sender<DirectoryEvent>,
     directory_rx: mpsc::Receiver<DirectoryEvent>,
     directory_generation: u64,
+    reconnect: playback::Reconnect,
     audio_tx: mpsc::Sender<AudioEvent>,
     audio_rx: mpsc::Receiver<AudioEvent>,
     dirty: bool,
-    last_save: Instant,
+    next_save: Instant,
     last_click: Option<(usize, Instant)>,
     selection_explicit: bool,
-    directory_threads: Vec<thread::JoinHandle<()>>,
+    directory_worker: Option<loader::Worker>,
 }
 impl App {
     pub fn new(mut config: Config, path: PathBuf) -> Self {
@@ -170,13 +173,14 @@ impl App {
             directory_tx,
             directory_rx,
             directory_generation: 0,
+            reconnect: Default::default(),
             audio_tx,
             audio_rx,
             dirty: false,
-            last_save: Instant::now(),
+            next_save: Instant::now() + Duration::from_millis(500),
             last_click: None,
             selection_explicit: false,
-            directory_threads: vec![],
+            directory_worker: None,
         }
     }
     pub fn station_name<'a>(&'a self, station: &'a Station) -> &'a str {
@@ -210,6 +214,9 @@ impl App {
     }
     fn install_stations(&mut self, stations: Vec<Station>) {
         self.directory_stations = stations;
+        self.rebuild_station_list();
+    }
+    fn rebuild_station_list(&mut self) {
         let mut stations = self.directory_stations.clone();
         self.config.sort.apply(
             &mut stations,
@@ -251,10 +258,9 @@ impl App {
             .unwrap_or(0);
     }
     fn load_directory(&mut self, force: bool) {
-        self.directory_threads.retain(|t| !t.is_finished());
-        let config = self.config.clone();
+        let config = &self.config;
         let query = self.query.trim().to_string();
-        let key = cache::key(&config, &query);
+        let key = cache::key(config, &query);
         let identity = key
             .as_ref()
             .map(|key| key.0.clone())
@@ -267,6 +273,9 @@ impl App {
         }
         self.directory_generation += 1;
         let generation = self.directory_generation;
+        if let Some(worker) = &self.directory_worker {
+            worker.send_replace(None);
+        }
         if self.directory_identity != identity {
             self.stations.clear();
             self.directory_stations.clear();
@@ -297,29 +306,50 @@ impl App {
             }
             .into();
         }
-        let tx = self.directory_tx.clone();
-        let cache = self.cache.clone();
-        let epoch = cache.epoch();
         self.loading = true;
         self.note(if self.showing_cache {
             "已显示缓存，正在联网更新…"
         } else {
             "正在加载电台目录…"
         });
-        self.directory_threads.push(thread::spawn(move || {
-            let result = directory::fetch(&config, &query)
-                .map_err(|_| "目录加载失败，请检查网络/订阅地址，或手动换源".into());
-            let cache_written = match (&key, &result) {
-                (Some(key), Ok(stations)) => cache.write(key, stations, epoch).unwrap_or(false),
-                _ => true,
-            };
-            let _ = tx.send(DirectoryEvent {
+        let worker = match self.directory_worker.as_ref() {
+            Some(worker) => worker,
+            None => match loader::start(self.cache.clone(), self.directory_tx.clone()) {
+                Ok(worker) => self.directory_worker.insert(worker),
+                Err(error) => {
+                    self.loading = false;
+                    self.directory_info = "目录更新失败".into();
+                    self.note(format!("{}: {error}", self.directory_info));
+                    return;
+                }
+            },
+        };
+        let config = &self.config;
+        let mut request = Config {
+            language: config.language,
+            source: config.source,
+            proxy: config.proxy.clone(),
+            ..Default::default()
+        };
+        match config.source {
+            2 => request.favorites.clone_from(&config.favorites),
+            3 => request.custom_stations.clone_from(&config.custom_stations),
+            4.. => request.subscriptions.clone_from(&config.subscriptions),
+            _ => {}
+        }
+        if !query.is_empty() && config.source != 0 {
+            request.aliases.clone_from(&config.aliases);
+        }
+        worker.send_replace(Some(
+            loader::Request {
+                config: request,
+                query,
+                key,
                 generation,
-                result,
-                saved_at: cache::now(),
-                cache_written,
-            });
-        }));
+                epoch: self.cache.epoch(),
+            }
+            .into(),
+        ));
     }
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
@@ -328,6 +358,9 @@ impl App {
                 continue;
             }
             changed = true;
+            if let Some(worker) = &self.directory_worker {
+                worker.send_replace(None);
+            }
             self.loading = false;
             match e.result {
                 Ok(stations) => {
@@ -364,29 +397,13 @@ impl App {
             }
         }
 
-        while let Ok(e) = self.audio_rx.try_recv() {
-            if e.generation != self.player.generation {
-                continue;
-            }
-            changed = true;
-            self.connecting = false;
-            match e.result {
-                Ok(m) => {
-                    self.playing = true;
-                    self.note(m)
-                }
-                Err(e) => {
-                    self.playing = false;
-                    self.note(format!("播放停止：{e} [Enter 重试 / R 换线 / S 换源]"));
-                }
-            }
-        }
+        changed |= self.tick_playback();
         if self.dirty
-            && self.last_save.elapsed() > Duration::from_millis(500)
+            && Instant::now() >= self.next_save
             && let Err(e) = self.save()
         {
             self.note(format!("配置保存失败：{e}"));
-            self.dirty = false;
+            self.next_save = Instant::now() + Duration::from_secs(5);
             changed = true;
         }
         changed
@@ -394,7 +411,7 @@ impl App {
     pub fn save(&mut self) -> Result<()> {
         self.config.save(&self.path)?;
         self.dirty = false;
-        self.last_save = Instant::now();
+        self.next_save = Instant::now() + Duration::from_millis(500);
         Ok(())
     }
     pub fn selected_station(&self) -> Option<&Station> {
@@ -402,48 +419,6 @@ impl App {
     }
     pub fn active_station(&self) -> Option<&Station> {
         self.config.last_station.as_ref()
-    }
-    fn playback_selection(&self) -> Option<Station> {
-        if self.selection_explicit {
-            self.selected_station().cloned()
-        } else {
-            self.config
-                .last_station
-                .as_ref()
-                .map(|last| {
-                    self.stations
-                        .iter()
-                        .find(|station| station.id == last.id)
-                        .unwrap_or(last)
-                        .clone()
-                })
-                .or_else(|| self.selected_station().cloned())
-        }
-    }
-    fn playback_route(&self) -> usize {
-        if self.selection_explicit {
-            self.route
-        } else {
-            self.config.last_route
-        }
-    }
-    pub fn start(&mut self, station: Station, route: usize) {
-        if station.urls.is_empty() {
-            self.note("电台没有播放地址");
-            return;
-        }
-        let route = route.min(station.urls.len() - 1);
-        self.config.last_station = Some(station.clone());
-        self.config.last_route = route;
-        self.dirty = true;
-        self.connecting = true;
-        self.playing = false;
-        self.player.play(
-            station.urls[route].clone(),
-            self.config.proxy.clone(),
-            self.audio_tx.clone(),
-        );
-        self.note(format!("正在连接 {} / 线路 {}…", station.name, route + 1));
     }
     fn change_volume(&mut self, value: u8) {
         self.config.volume = value.min(100);
@@ -496,7 +471,7 @@ impl App {
                     }
                 }
                 self.config.sort = crate::config::SortOrder::Manual;
-                self.install_stations(self.directory_stations.clone());
+                self.rebuild_station_list();
                 self.dirty = true;
                 self.note("已更新手动顺序");
             }
@@ -524,7 +499,7 @@ impl App {
             }
             Action::Sort => {
                 self.config.sort = self.config.sort.next_order();
-                self.install_stations(self.directory_stations.clone());
+                self.rebuild_station_list();
                 self.dirty = true;
                 self.note(format!(
                     "排序：{}",
@@ -533,22 +508,14 @@ impl App {
             }
             Action::Play => {
                 if self.playing || self.connecting {
-                    self.player.stop();
-                    self.playing = false;
-                    self.connecting = false;
-                    self.note("已停止")
+                    self.stop_playback()
                 } else if let Some(s) = self.playback_selection() {
                     self.start(s, self.playback_route())
                 } else {
                     self.note("先选择或添加一个电台")
                 }
             }
-            Action::Stop => {
-                self.player.stop();
-                self.playing = false;
-                self.connecting = false;
-                self.note("已停止")
-            }
+            Action::Stop => self.stop_playback(),
             Action::Simple => {
                 self.config.simple = !self.config.simple;
                 self.dirty = true
@@ -562,7 +529,7 @@ impl App {
                     self.close_all_modals();
                 }
                 self.selection_explicit = true;
-                if !self.loading || i != self.config.source {
+                if !self.loading || i != self.config.source || i == 3 {
                     self.config.source = i;
                     self.selected = 0;
                     self.route = 0;
@@ -595,7 +562,7 @@ impl App {
                         self.note("已收藏")
                     }
                     self.dirty = true;
-                    self.install_stations(self.directory_stations.clone());
+                    self.rebuild_station_list();
                     if self.config.source == 2 {
                         self.refresh()
                     }
@@ -617,26 +584,7 @@ impl App {
                 self.config.audio_effect = effect;
                 self.dirty = true;
             }
-            Action::Route => {
-                if let Some(s) = self.playback_selection() {
-                    self.route = (self.route + 1) % s.urls.len().max(1);
-                    let replay = self.playing || self.connecting;
-                    if replay {
-                        self.start(s, self.playback_route())
-                    } else {
-                        if self
-                            .config
-                            .last_station
-                            .as_ref()
-                            .is_some_and(|l| l.id == s.id)
-                        {
-                            self.config.last_route = self.route;
-                            self.dirty = true
-                        }
-                        self.note(format!("已选择线路 {} / {}", self.route + 1, s.urls.len()))
-                    }
-                }
-            }
+            Action::Route => self.change_route(),
             Action::SettingsRow(i) => self.settings_action(i),
             Action::FormField(i) => {
                 if let Modal::Form(f) = &mut self.modal {
@@ -796,6 +744,9 @@ impl App {
                 match self.cache.clear() {
                     Ok(()) => {
                         self.directory_generation += 1;
+                        if let Some(worker) = &self.directory_worker {
+                            worker.send_replace(None);
+                        }
                         self.loading = false;
                         self.showing_cache = false;
                         self.directory_info = "内存列表 · 磁盘缓存已清除".into();
@@ -835,7 +786,7 @@ impl App {
         if refresh_current {
             self.refresh();
         } else {
-            self.install_stations(self.directory_stations.clone());
+            self.rebuild_station_list();
         }
     }
 
@@ -890,6 +841,12 @@ impl App {
                 return;
             }
             10 => self.config.language.toggle(),
+            13 => {
+                self.config.auto_reconnect = !self.config.auto_reconnect;
+                if !self.config.auto_reconnect && self.reconnect.due.is_some() {
+                    self.stop_playback();
+                }
+            }
             12 => {
                 self.action(Action::Alias);
                 return;
@@ -939,27 +896,16 @@ impl App {
                         urls.push(stream_url(fields[2].trim())?.to_string())
                     }
                     let s = Station {
-                        id: format!("custom:{}", urls[0]),
+                        id: edit
+                            .map(|i| self.config.custom_stations[i].id.clone())
+                            .unwrap_or_else(|| self.config.new_custom_id()),
                         name: fields[0].trim().into(),
                         urls,
                         ..Default::default()
                     };
                     if let Some(i) = edit {
-                        let old_id = self.config.custom_stations[i].id.clone();
-                        if old_id != s.id {
-                            if let Some(alias) = self.config.aliases.remove(&old_id) {
-                                self.config.aliases.insert(s.id.clone(), alias);
-                            }
-                            for order in self.config.station_order.values_mut() {
-                                for id in order {
-                                    if *id == old_id {
-                                        *id = s.id.clone();
-                                    }
-                                }
-                            }
-                        }
                         for favorite in &mut self.config.favorites {
-                            if favorite.id == old_id {
+                            if favorite.id == s.id {
                                 *favorite = s.clone();
                             }
                         }
@@ -967,7 +913,7 @@ impl App {
                             .config
                             .last_station
                             .as_ref()
-                            .is_some_and(|last| last.id == old_id)
+                            .is_some_and(|last| last.id == s.id)
                         {
                             self.config.last_station = Some(s.clone());
                         }
@@ -1007,7 +953,11 @@ impl App {
         self.dirty = true;
         self.note("设置已应用");
         if kind == FormKind::Alias {
-            self.install_stations(self.directory_stations.clone());
+            if self.config.source != 0 && !self.query.trim().is_empty() {
+                self.refresh();
+            } else {
+                self.rebuild_station_list();
+            }
         } else if kind == FormKind::Proxy {
             if (self.playing || self.connecting)
                 && let Some(s) = self.config.last_station.clone()
@@ -1098,16 +1048,17 @@ impl App {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => self.cancel_modal(),
                     KeyCode::Down | KeyCode::Char('j') => {
-                        *i = (*i + 1) % 13;
+                        *i = (*i + 1) % 14;
                         self.settings_cursor = *i;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        *i = (*i + 12) % 13;
+                        *i = (*i + 13) % 14;
                         self.settings_cursor = *i;
                     }
                     KeyCode::Char('l') => self.settings_action(10),
                     KeyCode::Char('o') => self.settings_action(11),
                     KeyCode::Char('a') => self.settings_action(12),
+                    KeyCode::Char('r') => self.settings_action(13),
                     KeyCode::Char(c @ '0'..='9') => {
                         let row = if c == '0' {
                             9
@@ -1427,6 +1378,27 @@ mod tests {
         assert!(matches!(&a.modal,Modal::Search(s)if s=="q"));
     }
     #[test]
+    fn restored_playback_cycles_from_the_active_route_even_outside_the_directory() {
+        let mut saved = station("saved");
+        saved.urls = (0..3).map(|n| format!("http://127.0.0.1:1/{n}")).collect();
+        let mut app = App::new(
+            Config {
+                last_station: Some(saved),
+                last_route: 1,
+                ..Default::default()
+            },
+            "unused".into(),
+        );
+        app.install_stations(vec![station("other")]);
+        app.action(Action::Play);
+        app.action(Action::Route);
+        assert_eq!(app.config.last_route, 2);
+        assert_eq!(app.route, 2);
+        app.action(Action::Route);
+        assert_eq!(app.config.last_route, 0);
+        app.action(Action::Stop);
+    }
+    #[test]
     fn restore_plays_last_station_even_if_absent_from_directory() {
         let c = Config {
             last_station: Some(station("remembered")),
@@ -1454,6 +1426,49 @@ mod tests {
         assert_eq!(a.playback_selection().unwrap().urls, refreshed.urls);
     }
     #[test]
+    fn failed_autosave_retries_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::create_dir(&path).unwrap();
+        let mut app = App::new(Config::default(), path.clone());
+        app.action(Action::Volume(17));
+        app.next_save = Instant::now();
+        app.tick();
+        assert!(app.dirty);
+        std::fs::remove_dir(&path).unwrap();
+        app.tick();
+        assert!(!path.exists());
+        app.next_save = Instant::now();
+        app.tick();
+        assert!(!app.dirty);
+        assert_eq!(Config::load(&path).unwrap().volume, 17);
+    }
+    #[test]
+    fn same_url_presets_keep_separate_favorites() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(Config::default(), dir.path().join("config.toml"));
+        for name in ["A", "B"] {
+            app.action(Action::AddStation);
+            let Modal::Form(f) = &mut app.modal else {
+                panic!()
+            };
+            f.fields[0] = name.into();
+            f.fields[1] = "https://example.org/stream".into();
+            app.action(Action::Apply);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.loading && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            app.tick();
+        }
+        assert_eq!(app.stations.len(), 2);
+        app.action(Action::Station(1));
+        app.action(Action::Favorite);
+        assert_eq!(app.selected, 1);
+        app.action(Action::Station(0));
+        assert!(!app.selected_is_favorite());
+    }
+    #[test]
     fn editing_station_updates_favorites_and_last_session() {
         let s = station("old");
         let c = Config {
@@ -1471,6 +1486,7 @@ mod tests {
         }
         a.action(Action::Apply);
         assert_eq!(a.config.custom_stations.len(), 1);
+        assert_eq!(a.config.custom_stations[0].id, "old");
         assert_eq!(a.config.favorites[0].name, "Renamed");
         assert_eq!(
             a.config.last_station.as_ref().unwrap().urls[0],
@@ -1736,6 +1752,85 @@ mod cache_and_navigation_tests {
         );
     }
     #[test]
+    fn switching_away_closes_old_socket_before_revisiting_same_source() {
+        let d = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://{}/list", listener.local_addr().unwrap());
+        let mut app = app_for_subscription(location, d.path());
+        app.refresh();
+        let (mut first, _) = listener.accept().unwrap();
+        first
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            first.read_exact(&mut b).unwrap();
+            headers.push(b[0]);
+        }
+        app.action(Action::Source(2));
+        app.action(Action::Source(4));
+        match first.read(&mut [0]) {
+            Ok(0) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+            result => panic!("previous directory socket still active: {result:?}"),
+        }
+        let (mut next, _) = listener.accept().unwrap();
+        next.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0; 4096];
+        assert!(next.read(&mut buf).unwrap() > 0);
+        let body = "#EXTM3U\n#EXTINF:-1,New\nhttps://example.com/new\n";
+        write!(
+            next,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        finish_loading(&mut app);
+        let key = cache::key(&app.config, "").unwrap();
+        assert_eq!(app.cache.read(&key, "").unwrap().stations, app.stations);
+        assert_eq!(app.stations[0].name, "New");
+    }
+
+    #[test]
+    fn alias_changes_invalidate_only_client_filtered_searches() {
+        let d = tempfile::tempdir().unwrap();
+        let mut app = app_for_subscription("https://example.com/list".into(), d.path());
+        let original = cache::key(&app.config, "").unwrap();
+        let search = cache::key(&app.config, "Jazz").unwrap();
+        app.config.aliases.insert("id".into(), "Jazz".into());
+        assert_eq!(original.0, cache::key(&app.config, "").unwrap().0);
+        assert_ne!(search.0, cache::key(&app.config, "Jazz").unwrap().0);
+    }
+
+    #[test]
+    fn editing_alias_reapplies_active_local_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            Config {
+                source: 3,
+                custom_stations: vec![station("Instrumental", "https://example.com/music")],
+                ..Default::default()
+            },
+            dir.path().join("settings.toml"),
+        );
+        app.config
+            .aliases
+            .insert("https://example.com/music".into(), "Jazz".into());
+        app.query = "Jazz".into();
+        app.refresh();
+        finish_loading(&mut app);
+        assert_eq!(app.stations.len(), 1);
+        app.action(Action::Alias);
+        let Modal::Form(form) = &mut app.modal else {
+            panic!()
+        };
+        form.fields[0] = "Rock".into();
+        app.action(Action::Apply);
+        finish_loading(&mut app);
+        assert!(app.stations.is_empty());
+    }
+    #[test]
     fn fresh_cache_avoids_network_and_survives_app_restart() {
         let d = tempfile::tempdir().unwrap();
         let location = "http://unresolvable.invalid/list.m3u".into();
@@ -1747,7 +1842,7 @@ mod cache_and_navigation_tests {
             .unwrap();
         a.refresh();
         assert!(!a.loading);
-        assert!(a.directory_threads.is_empty());
+        assert!(a.directory_worker.is_none());
         assert_eq!(a.stations, vec![saved.clone()]);
         let mut b = App::new(a.config.clone(), a.path.clone());
         b.cache = DirectoryCache::new(d.path().join("cache"));
@@ -1769,7 +1864,7 @@ mod cache_and_navigation_tests {
             .unwrap();
         a.refresh();
         assert_eq!(a.stations[0].name, "Old");
-        assert!(a.directory_threads.is_empty());
+        assert!(a.directory_worker.is_none());
         a.action(Action::ForceRefresh);
         finish_loading(&mut a);
         server.join().unwrap();
@@ -1821,6 +1916,7 @@ mod cache_and_navigation_tests {
         finish_loading(&mut a);
         server.join().unwrap();
         assert_eq!(a.stations, vec![old]);
+        assert!(a.status.contains("HTTP 500"));
         assert!(a.status.contains("继续显示缓存"));
         assert!(a.cache.read(&key, "").is_some());
     }
@@ -2025,12 +2121,11 @@ mod inflight_cache_tests {
             connected_tx.send(()).unwrap();
             release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
             let body = "#EXTM3U\n#EXTINF:-1,New\nhttps://example.com/new\n";
-            write!(
+            let _ = write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
-            )
-            .unwrap();
+            );
         });
         let config = Config {
             source: 4,
@@ -2060,15 +2155,11 @@ mod inflight_cache_tests {
         let generation = app.directory_generation;
         app.force_refresh();
         assert_eq!(app.directory_generation, generation);
-        assert_eq!(app.directory_threads.len(), 1);
+        assert!(app.directory_worker.is_some());
         app.action(Action::ClearCache);
         app.action(Action::ConfirmDelete);
         release_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while app.directory_threads.iter().any(|t| !t.is_finished()) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(app.directory_threads.iter().all(|t| t.is_finished()));
+        assert!(app.directory_worker.as_ref().unwrap().borrow().is_none());
         app.tick();
         server.join().unwrap();
         assert!(app.cache.read(&key, "").is_none());
@@ -2149,7 +2240,7 @@ mod sorting_alias_tests {
         assert_eq!(a.selected_station().unwrap().id, "z");
         assert_eq!(a.route, 1);
         a.config.sort = SortOrder::Default;
-        a.install_stations(a.directory_stations.clone());
+        a.rebuild_station_list();
         assert_eq!(ids(&a), ["z", "a"]);
     }
     #[test]

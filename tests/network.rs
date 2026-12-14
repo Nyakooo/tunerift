@@ -261,16 +261,25 @@ fn directory_client_supports_authenticated_http_proxy() {
             .unwrap();
         request
     });
-    let client = tunerift::directory::client(&format!("http://user:password@{address}")).unwrap();
-    assert_eq!(
-        client
-            .get("http://no-such-directory.invalid/stations")
-            .send()
-            .unwrap()
-            .text()
-            .unwrap(),
-        "[]"
-    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let client =
+                tunerift::directory::client(&format!("http://user:password@{address}")).unwrap();
+            assert_eq!(
+                client
+                    .get("http://no-such-directory.invalid/stations")
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap(),
+                "[]"
+            );
+        });
     let request = worker.join().unwrap().to_lowercase();
     assert!(request.contains("proxy-authorization: basic dxnlcjpwyxnzd29yza=="));
     assert!(request.contains("http://no-such-directory.invalid/stations"));

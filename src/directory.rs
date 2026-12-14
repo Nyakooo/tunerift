@@ -1,6 +1,6 @@
 use crate::config::{Config, Station, stream_url, validate_proxy};
 use anyhow::{Context, Result, bail};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde::Deserialize;
 use std::{io::Read, time::Duration};
 
@@ -26,17 +26,64 @@ pub fn source_names(c: &Config) -> Vec<String> {
     n.extend(c.subscriptions.iter().map(|s| s.name.clone()));
     n
 }
-pub fn bounded_text(response: reqwest::blocking::Response) -> Result<String> {
-    let mut s = String::new();
-    response
-        .error_for_status()?
-        .take(8_000_001)
-        .read_to_string(&mut s)?;
-    if s.len() > 8_000_000 {
-        bail!("目录超过 8 MB 限制")
-    };
-    Ok(s)
+const MAX_BYTES: usize = 8_000_000;
+
+async fn bounded_text(response: reqwest::Response) -> Result<String> {
+    let mut response = response.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > MAX_BYTES {
+            bail!("目录超过 8 MB 限制")
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(bytes)?)
 }
+
+fn local_text(path: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .context("本地订阅文件读取失败")?
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("本地订阅文件读取失败")?;
+    if bytes.len() > MAX_BYTES {
+        bail!("目录超过 8 MB 限制")
+    }
+    Ok(String::from_utf8(bytes)?)
+}
+
+pub(crate) fn error_message(error: anyhow::Error, config: &Config) -> String {
+    let lang = config.language;
+    if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+        if http.is_timeout() {
+            return lang
+                .text("目录请求超时", "Directory request timed out")
+                .into();
+        }
+        if let Some(status) = http.status() {
+            return format!("HTTP {status}");
+        }
+        if !config.proxy.is_empty() {
+            return lang
+                .text(
+                    "目录连接失败，请检查代理",
+                    "Directory connection failed. Check your proxy",
+                )
+                .into();
+        }
+        return lang
+            .text("目录网络连接失败", "Directory network connection failed")
+            .into();
+    }
+    if error.is::<serde_json::Error>() || error.is::<std::string::FromUtf8Error>() {
+        return lang
+            .text("目录格式或编码无效", "Invalid directory format or encoding")
+            .into();
+    }
+    error.to_string()
+}
+
 #[derive(Deserialize)]
 struct RadioStation {
     stationuuid: String,
@@ -50,16 +97,24 @@ struct RadioStation {
     url_resolved: String,
 }
 pub fn fetch(c: &Config, query: &str) -> Result<Vec<Station>> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(fetch_async(c, query))
+}
+pub(crate) async fn fetch_async(c: &Config, query: &str) -> Result<Vec<Station>> {
     let query = query.trim();
     match c.source {
-        0 => radio_browser(&client(&c.proxy)?, query),
+        0 => radio_browser(&client(&c.proxy)?, query).await,
         1 => {
             let http = client(&c.proxy)?;
             let text = bounded_text(
                 http.get("https://somafm.com/channels.json")
                     .send()
+                    .await
                     .context("SomaFM 无法连接")?,
-            )?;
+            )
+            .await?;
             let json: serde_json::Value = serde_json::from_str(&text)?;
             let mut out = vec![];
             for channel in json["channels"].as_array().context("SomaFM 目录格式错误")? {
@@ -92,22 +147,23 @@ pub fn fetch(c: &Config, query: &str) -> Result<Vec<Station>> {
             let sub = c.subscriptions.get(i - 4).context("目录源已不存在")?;
             let text =
                 if sub.location.starts_with("https://") || sub.location.starts_with("http://") {
-                    bounded_text(client(&c.proxy)?.get(&sub.location).send()?)?
+                    bounded_text(client(&c.proxy)?.get(&sub.location).send().await?).await?
                 } else {
-                    std::fs::read_to_string(&sub.location).context("本地订阅文件读取失败")?
+                    local_text(&sub.location)?
                 };
             Ok(filter(parse_playlist(&text, &sub.location)?, query, c))
         }
     }
 }
-fn radio_browser(http: &Client, query: &str) -> Result<Vec<Station>> {
+async fn radio_browser(http: &Client, query: &str) -> Result<Vec<Station>> {
     // These are mirrors of ONE directory, not independent station sources.
+    let mut last_error = None;
     for host in [
         "https://de1.api.radio-browser.info",
         "https://nl1.api.radio-browser.info",
         "https://at1.api.radio-browser.info",
     ] {
-        let result = (|| -> Result<Vec<Station>> {
+        let result: Result<Vec<Station>> = async {
             let response = http
                 .get(format!("{host}/json/stations/search"))
                 .query(&[
@@ -117,8 +173,9 @@ fn radio_browser(http: &Client, query: &str) -> Result<Vec<Station>> {
                     ("order", "clickcount"),
                     ("reverse", "true"),
                 ])
-                .send()?;
-            let raw: Vec<RadioStation> = serde_json::from_str(&bounded_text(response)?)?;
+                .send()
+                .await?;
+            let raw: Vec<RadioStation> = serde_json::from_str(&bounded_text(response).await?)?;
             Ok(raw
                 .into_iter()
                 .filter_map(|r| {
@@ -141,14 +198,19 @@ fn radio_browser(http: &Client, query: &str) -> Result<Vec<Station>> {
                     }
                 })
                 .collect())
-        })();
-        if let Ok(stations) = result {
-            return Ok(stations);
+        }
+        .await;
+        match result {
+            Ok(stations) => return Ok(stations),
+            Err(e) => last_error = Some(e),
         }
     }
-    bail!("Radio Browser 连接失败，请重试、检查代理或手动切换目录源")
+    Err(last_error.expect("at least one directory mirror"))
 }
 fn filter(stations: Vec<Station>, query: &str, config: &Config) -> Vec<Station> {
+    if query.is_empty() {
+        return stations;
+    }
     let q = query.to_lowercase();
     stations
         .into_iter()
@@ -244,6 +306,17 @@ pub fn parse_playlist(text: &str, base: &str) -> Result<Vec<Station>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_subscription_size_is_bounded() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        f.as_file().set_len(MAX_BYTES as u64 + 1).unwrap();
+        assert_eq!(
+            local_text(f.path().to_str().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "目录超过 8 MB 限制"
+        );
+    }
     #[test]
     fn m3u_relative_and_query() {
         let s = parse_playlist(

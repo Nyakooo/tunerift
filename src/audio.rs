@@ -177,7 +177,7 @@ fn play_inner(
     let sink = Arc::new(sink);
     let channels = output.config().channel_count();
     let rate = output.config().sample_rate();
-    let source = UniformSourceIterator::new(source, channels, rate);
+    let source = Metered::new(UniformSourceIterator::new(source, channels, rate), levels);
     output
         .mixer()
         .add(EffectsOutput::new(source, settings, cancel.clone()));
@@ -190,6 +190,7 @@ fn play_inner(
     }
     let mut started = Some(started);
     let mut bad_packets = 0;
+    let mut samples: Option<SampleBuffer<f32>> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             sink.stop();
@@ -226,11 +227,16 @@ fn play_inner(
         };
         let spec = *decoded.spec();
         let channels = spec.channels.count() as u16;
-        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        samples.copy_interleaved_ref(decoded);
-        sink.append(Metered::new(
-            SamplesBuffer::new(channels, spec.rate, samples.samples().to_vec()),
-            levels.clone(),
+        let buffer =
+            samples.get_or_insert_with(|| SampleBuffer::new(decoded.capacity() as u64, spec));
+        if buffer.capacity() < decoded.frames() * channels as usize {
+            *buffer = SampleBuffer::new(decoded.capacity() as u64, spec);
+        }
+        buffer.copy_interleaved_ref(decoded);
+        sink.append(SamplesBuffer::new(
+            channels,
+            spec.rate,
+            buffer.samples().to_vec(),
         ));
         if let Some(started) = started.take() {
             started()
@@ -324,16 +330,16 @@ impl<S: Source> Source for EffectsOutput<S> {
         None
     }
 }
-struct Metered {
-    source: SamplesBuffer,
+struct Metered<S> {
+    source: S,
     levels: Arc<Mutex<Levels>>,
     channels: u16,
     index: usize,
     peaks: [f32; 2],
     window: Vec<f32>,
 }
-impl Metered {
-    fn new(source: SamplesBuffer, levels: Arc<Mutex<Levels>>) -> Self {
+impl<S: Source> Metered<S> {
+    fn new(source: S, levels: Arc<Mutex<Levels>>) -> Self {
         let channels = source.channels();
         Self {
             source,
@@ -345,17 +351,17 @@ impl Metered {
         }
     }
 }
-impl Iterator for Metered {
+impl<S: Source> Iterator for Metered<S> {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         let sample = self.source.next()?;
-        let channel = self.index % self.channels as usize;
+        let channel = self.index;
         self.peaks[channel.min(1)] = self.peaks[channel.min(1)].max(sample.abs());
         if channel == 0 {
             self.window.push(sample)
         }
-        self.index += 1;
-        if self.window.len() >= 1024 {
+        self.index = (channel + 1) % self.channels as usize;
+        if self.index == 0 && self.window.len() >= 1024 {
             if let Ok(mut levels) = self.levels.try_lock() {
                 levels.left = self.peaks[0];
                 levels.right = if self.channels == 1 {
@@ -372,7 +378,7 @@ impl Iterator for Metered {
         Some(sample)
     }
 }
-impl Source for Metered {
+impl<S: Source> Source for Metered<S> {
     fn current_span_len(&self) -> Option<usize> {
         self.source.current_span_len()
     }
@@ -386,41 +392,86 @@ impl Source for Metered {
         self.source.total_duration()
     }
 }
+use rustfft::{Fft, FftPlanner, num_complex::Complex32};
+
+struct Spectrum {
+    fft: Arc<dyn Fft<f32>>,
+    buffer: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+    window: [f32; 1024],
+    bands: [(usize, usize); 24],
+}
+impl Spectrum {
+    fn new() -> Self {
+        let fft = FftPlanner::new().plan_fft_forward(1024);
+        Self {
+            scratch: vec![Complex32::default(); fft.get_inplace_scratch_len()],
+            fft,
+            buffer: vec![Complex32::default(); 1024],
+            window: std::array::from_fn(|i| {
+                0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 1023.).cos()
+            }),
+            bands: std::array::from_fn(|i| {
+                let low = 512_f32.powf(i as f32 / 24.) as usize;
+                let high = 512_f32.powf((i + 1) as f32 / 24.) as usize;
+                (low, high.max(low + 1).min(512))
+            }),
+        }
+    }
+    fn analyze(&mut self, samples: &[f32]) -> Vec<u64> {
+        for ((value, weight), sample) in self.buffer.iter_mut().zip(&self.window).zip(samples) {
+            *value = Complex32::new(weight * sample, 0.);
+        }
+        self.fft
+            .process_with_scratch(&mut self.buffer, &mut self.scratch);
+        self.bands
+            .iter()
+            .map(|&(low, high)| {
+                let power = self.buffer[low..high]
+                    .iter()
+                    .map(|c| c.norm())
+                    .fold(0_f32, f32::max)
+                    / 256.;
+                ((20. * power.max(0.00001).log10() + 60.) / 60. * 100.).clamp(0., 100.) as u64
+            })
+            .collect()
+    }
+}
 pub fn spectrum(samples: &[f32]) -> Vec<u64> {
-    use rustfft::{FftPlanner, num_complex::Complex};
     if samples.len() < 1024 {
         return vec![0; 24];
-    };
-    let mut buffer: Vec<_> = samples
-        .iter()
-        .take(1024)
-        .enumerate()
-        .map(|(i, s)| {
-            Complex::new(
-                s * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / 1023.).cos()),
-                0.,
-            )
-        })
-        .collect();
-    FftPlanner::new()
-        .plan_fft_forward(1024)
-        .process(&mut buffer);
-    (0..24)
-        .map(|i| {
-            let low = (1.0_f32 * (512_f32).powf(i as f32 / 24.)) as usize;
-            let high = ((512_f32).powf((i + 1) as f32 / 24.)) as usize;
-            let power = buffer[low..high.max(low + 1).min(512)]
-                .iter()
-                .map(|c| c.norm())
-                .fold(0_f32, f32::max)
-                / 256.;
-            ((20. * power.max(0.00001).log10() + 60.) / 60. * 100.).clamp(0., 100.) as u64
-        })
-        .collect()
+    }
+    thread_local! {static SPECTRUM: std::cell::RefCell<Spectrum> = std::cell::RefCell::new(Spectrum::new());}
+    SPECTRUM.with_borrow_mut(|s| s.analyze(samples))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn meter_spans_short_packets() {
+        for frames in [576, 960] {
+            let (sink, source) = Sink::new();
+            let levels = Arc::new(Mutex::new(Levels::default()));
+            let metered =
+                Metered::new(UniformSourceIterator::new(source, 2, 44100), levels.clone());
+            for _ in 0..4 {
+                sink.append(SamplesBuffer::new(2, 44100, vec![0.5; frames * 2]));
+            }
+            assert_eq!(metered.take(4096).count(), 4096);
+            let result = levels.lock().unwrap();
+            assert_eq!((result.left, result.right), (0.5, 0.5));
+            assert_eq!(result.samples, vec![0.5; 1024]);
+        }
+    }
+    #[test]
+    fn meter_includes_last_right_sample() {
+        let levels = Arc::new(Mutex::new(Levels::default()));
+        let mut samples = vec![0.1; 2048];
+        samples[2047] = 0.9;
+        let source = SamplesBuffer::new(2, 44100, samples);
+        assert_eq!(Metered::new(source, levels.clone()).count(), 2048);
+        assert_eq!(levels.lock().unwrap().right, 0.9);
+    }
     #[test]
     fn fft_sine_has_energy_silence_does_not() {
         assert!(spectrum(&vec![0.; 1024]).iter().all(|v| *v == 0));
@@ -430,6 +481,7 @@ mod tests {
         let bins = spectrum(&s);
         let peak = bins.iter().enumerate().max_by_key(|(_, v)| *v).unwrap().0;
         assert!((11..16).contains(&peak));
+        assert_eq!(spectrum(&[0.; 1024]), vec![0; 24]);
     }
     #[test]
     fn output_applies_a_preset_to_audio_already_queued() {

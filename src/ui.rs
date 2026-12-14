@@ -796,7 +796,7 @@ fn player(f: &mut Frame, a: &mut App, r: Rect, p: Palette, boxed: bool, details:
                     lang,
                     "线路 {}/{} · {}",
                     "Route {}/{} · {}",
-                    a.config.last_route + 1,
+                    a.config.last_route.saturating_add(1),
                     s.urls.len(),
                     if a.config.proxy.is_empty() {
                         ltext!(lang, "直连", "Direct")
@@ -957,7 +957,12 @@ fn sources(f: &mut Frame, a: &mut App, r: Rect, p: Palette, boxed: bool) {
         )
     }
     if inner.height >= 2 {
-        let label = lformat!(lang, "[换线路：{}]", "[r Route: {}]", a.route + 1);
+        let label = lformat!(
+            lang,
+            "[换线路：{}]",
+            "[r Route: {}]",
+            a.playback_route().saturating_add(1)
+        );
         button(
             f,
             a,
@@ -1023,7 +1028,7 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect, p: Palette) {
         area,
         76,
         match &a.modal {
-            Modal::Settings(_) => 19,
+            Modal::Settings(_) => 20,
             Modal::Sources => directory::source_names(&a.config).len() as u16 + 7,
             Modal::Stations => a.config.custom_stations.len() as u16 + 7,
             Modal::Form(form) => form.fields.len() as u16 * 3 + 7,
@@ -1215,22 +1220,25 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect, p: Palette) {
                         "简体中文"
                     }
                 ),
-            ];
-            let mut rows = rows.to_vec();
-            rows.push(lformat!(
-                lang,
-                "排序           {}",
-                "Sort           {}",
-                c.sort.name(lang)
-            ));
-            rows.push(
+                lformat!(
+                    lang,
+                    "排序           {}",
+                    "Sort           {}",
+                    c.sort.name(lang)
+                ),
                 ltext!(
                     lang,
                     "电台别名 / 编辑当前选中电台",
                     "Station alias / Edit selected station"
                 )
                 .into(),
-            );
+                lformat!(
+                    lang,
+                    "断流自动重连   {}",
+                    "Auto reconnect {}",
+                    on(c.auto_reconnect)
+                ),
+            ];
             let visible = inner.height.saturating_sub(2).max(1) as usize;
             let first = selected.saturating_sub(visible - 1);
             for (i, label) in rows.iter().enumerate().skip(first).take(visible) {
@@ -1251,6 +1259,8 @@ fn modal(f: &mut Frame, a: &mut App, area: Rect, p: Palette) {
                             "o".into()
                         } else if i == 12 {
                             "a".into()
+                        } else if i == 13 {
+                            "r".into()
                         } else {
                             ((i + 1) % 10).to_string()
                         }
@@ -1817,6 +1827,28 @@ mod tests {
         a.action(Action::SettingsRow(10));
         assert_eq!(a.config.language, Language::English);
         assert!(render(&mut a, &mut terminal).contains("English"));
+    }
+    #[test]
+    fn reconnect_setting_is_reachable_and_persists() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut app = App::new(Config::default(), path.clone());
+        app.action(Action::Settings);
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::Settings(13)));
+        let mut terminal = Terminal::new(TestBackend::new(90, 18)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(
+            app.hits
+                .iter()
+                .any(|(_, action)| *action == Action::SettingsRow(13))
+        );
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.save().unwrap();
+        assert!(Config::load(&path).unwrap().auto_reconnect);
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        assert!(!app.config.auto_reconnect);
     }
     #[test]
     fn english_generated_ui_has_no_untranslated_chinese_across_layouts_and_menus() {

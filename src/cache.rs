@@ -61,7 +61,13 @@ pub fn key(config: &Config, query: &str) -> Option<CacheKey> {
             format!("subscription:{location}")
         }
     };
-    let identity = serde_json::to_vec(&(source, query.trim(), &config.proxy)).ok()?;
+    let query = query.trim();
+    let identity = if !query.is_empty() && config.source != 0 {
+        serde_json::to_vec(&(source, query, &config.proxy, &config.aliases))
+    } else {
+        serde_json::to_vec(&(source, query, &config.proxy))
+    }
+    .ok()?;
     Some(CacheKey(digest(&identity)))
 }
 pub fn ttl(query: &str) -> u64 {

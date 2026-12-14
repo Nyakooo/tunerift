@@ -106,9 +106,11 @@ A compact stereo level meter is used by default. Enable the live FFT spectrum in
 
 Built-in sources include [Radio Browser](https://www.radio-browser.info/) and [SomaFM](https://somafm.com/listen/), alongside favorites, custom stations, and M3U/PLS subscriptions. SomaFM streams are intended for personal listening; follow its [usage guidance](https://somafm.com/live/directstreamlinks.html).
 
-Add an online M3U/PLS URL or a full local file path in Settings. Subscriptions and custom stations can be edited and deleted there. An HLS `.m3u8` URL is an individual live stream: use **Add station**, rather than importing it as a station directory. You can also add a backup stream URL when creating a station.
+Add an online M3U/PLS URL or a full local file path in Settings. Subscriptions and custom stations can be edited and deleted there. An HLS `.m3u8` URL is an individual live stream: use **Add station**, rather than importing it as a station directory. You can also add a backup stream URL when creating a station. Local and online subscription lists are limited to 8 MB each.
 
 Directory sources and stream routes are separate choices. Radio Browser mirrors belong to a single directory source. Switching sources does not stop the current station, and connection failures do not automatically switch sources. Press Enter to retry, `r` to change route, or `s` to change source.
+
+Press `r` in Settings to toggle **Auto reconnect** (off by default). If a stream stops or ends after playback starts, Tunerift retries the same route after delays of 1, 2 and 4 seconds, with up to three retries per playback session. Initial connection failures are not retried. Press Space to stop or disable the setting to cancel a pending retry.
 
 ## Sorting and station aliases
 

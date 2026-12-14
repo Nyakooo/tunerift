@@ -96,6 +96,10 @@ fn capture<'a>(template: &str, value: &'a str) -> Option<Vec<&'a str>> {
 }
 
 const MESSAGES: &[(&str, &str)] = &[
+    (
+        "直播中断，{} 秒后重连（{}/3）",
+        "Stream interrupted, reconnecting in {}s ({}/3)",
+    ),
     ("排序：默认顺序", "Sort: Default order"),
     ("排序：名称升序", "Sort: Name ascending"),
     ("排序：名称降序", "Sort: Name descending"),

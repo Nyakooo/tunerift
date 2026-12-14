@@ -1,11 +1,15 @@
-## Tunerift v0.1.7
+## Tunerift v0.1.8
 
 ### 更新 / Changes
 
-- 新增 `v`（view）快捷键，临时显示设置了别名的电台原名，再按 `v` 立即恢复别名；长按不会反复切换。
-  Press `v` (view) to temporarily display original station names, then press `v` again to restore aliases. Holding the key does not repeatedly toggle names.
-- 鼠标悬浮和移动不影响原名回显，也不触发重绘；其他按键、点击、滚轮和拖动恢复别名并照常执行。
-  Mouse hovering and movement do not dismiss the preview or trigger redraws. Other keys, clicks, scrolling, and dragging restore aliases and proceed normally.
+- 修复恢复会话后换线无效的问题。设置中按 `r` 可开启断流自动重连，默认关闭。每次播放最多重试三次，按空格可取消。
+  Switching routes now works after restoring a session. Press `r` in Settings to enable automatic reconnection (off by default). Tunerift retries up to three times per session. Press Space to cancel.
+- 修复短音频包导致电平表和频谱静止的问题，减少解码、频谱计算和大目录排序时的内存分配。
+  Meters and the spectrum now work with short audio packets. Decoding, spectrum analysis and sorting large directories use fewer allocations.
+- 切源时取消旧目录请求，避免旧结果覆盖新缓存。修改别名后重新筛选当前搜索结果。本地和网络订阅列表均限制为 8 MB。
+  Switching sources cancels stale requests to keep the cache current. Alias edits refresh local search results. Local and online subscription lists now share an 8 MB limit.
+- 同地址自定义电台可独立收藏、排序和设置别名。修复连续添加时列表遗漏的问题。配置保存失败后会自动重试。
+  Custom stations sharing a URL now keep separate favorites, sort positions and aliases. Stations added in quick succession all appear in the list. Failed settings saves are retried automatically.
 
 ### 升级 / Upgrade
 

@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -186,6 +186,7 @@ pub struct Config {
     pub theme: Theme,
     pub simple: bool,
     pub startup_autoplay: bool,
+    pub auto_reconnect: bool,
     pub proxy: String,
     pub spectrum: bool,
     pub source: usize,
@@ -208,6 +209,7 @@ impl Default for Config {
             theme: Theme::Mint,
             simple: true,
             startup_autoplay: false,
+            auto_reconnect: false,
             proxy: String::new(),
             spectrum: false,
             source: 0,
@@ -240,6 +242,41 @@ impl Config {
             .map(String::as_str)
             .unwrap_or(&station.name)
     }
+    pub(crate) fn new_custom_id(&self) -> String {
+        let used: HashSet<_> = self
+            .custom_stations
+            .iter()
+            .chain(&self.favorites)
+            .chain(&self.last_station)
+            .map(|s| &s.id)
+            .chain(self.aliases.keys())
+            .chain(self.station_order.values().flatten())
+            .filter_map(|id| id.strip_prefix("custom:")?.parse::<usize>().ok())
+            .collect();
+        let next = (1..).find(|n| !used.contains(n)).unwrap();
+        format!("custom:{next}")
+    }
+
+    fn separate_duplicate_presets(&mut self) {
+        let mut seen = HashSet::new();
+        for i in 0..self.custom_stations.len() {
+            let preset = &self.custom_stations[i];
+            if !preset.id.is_empty() && seen.insert(preset.id.clone()) {
+                continue;
+            }
+            let id = self.new_custom_id();
+            for saved in self.favorites.iter_mut().chain(&mut self.last_station) {
+                if saved == preset {
+                    saved.id.clone_from(&id);
+                }
+            }
+            if let Some(alias) = self.aliases.get(&preset.id).cloned() {
+                self.aliases.insert(id.clone(), alias);
+            }
+            self.custom_stations[i].id = id;
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             let c = Self::default();
@@ -250,25 +287,20 @@ impl Config {
             .context("配置 TOML 格式错误；原文件未修改")?;
         c.volume = c.volume.min(100);
         validate_proxy(&c.proxy)?;
+        c.separate_duplicate_presets();
         Ok(c)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("toml.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         use std::io::Write;
-        let mut f = options.open(&tmp)?;
-        f.write_all(toml::to_string_pretty(self)?.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, path).context("保存配置失败")?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).context("保存配置失败")?;
         Ok(())
     }
 }
@@ -335,6 +367,79 @@ mod tests {
         assert_eq!(r.last_station, c.last_station);
         assert_eq!(r.last_route, 1);
         assert!(!r.simple);
+    }
+    #[test]
+    fn duplicate_legacy_presets_keep_matching_session_and_favorite() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let a = Station {
+            id: "custom:https://example.org/live".into(),
+            name: "A".into(),
+            urls: vec!["https://example.org/live".into()],
+            ..Default::default()
+        };
+        let b = Station {
+            name: "B".into(),
+            ..a.clone()
+        };
+        let c = Config {
+            custom_stations: vec![a.clone(), b.clone()],
+            favorites: vec![b.clone()],
+            last_station: Some(b),
+            ..Default::default()
+        };
+        c.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let migrated = &loaded.custom_stations[1];
+        assert_ne!(migrated.id, a.id);
+        assert_eq!(loaded.favorites[0], *migrated);
+        assert_eq!(loaded.last_station.as_ref(), Some(migrated));
+        loaded.save(&path).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().custom_stations,
+            loaded.custom_stations
+        );
+    }
+    #[test]
+    fn saving_uses_a_private_temporary_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("config.toml");
+        let other = path.with_extension("toml.tmp");
+        fs::write(&other, "other writer").unwrap();
+        Config::default().save(&path).unwrap();
+        assert_eq!(fs::read_to_string(other).unwrap(), "other writer");
+    }
+    #[test]
+    fn concurrent_saves_leave_one_complete_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for volume in 1..=4 {
+                let path = &path;
+                let start = &start;
+                scope.spawn(move || {
+                    let config = Config {
+                        volume,
+                        last_route: volume as usize,
+                        ..Default::default()
+                    };
+                    start.wait();
+                    config.save(path).unwrap();
+                });
+            }
+        });
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.last_route, config.volume as usize);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
     #[test]
     fn legacy_configs_default_to_english() {
